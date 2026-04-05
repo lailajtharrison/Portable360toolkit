@@ -1975,7 +1975,12 @@ class ToolkitHandler(http.server.BaseHTTPRequestHandler):
             else:
                 cmd = [tool_path, sparse_dir]
 
-            subprocess.Popen(cmd)
+            # Force Metal GPU backend on macOS to avoid CPU-only training
+            env = os.environ.copy()
+            if sys.platform == "darwin":
+                env["WGPU_BACKEND"] = "metal"
+
+            subprocess.Popen(cmd, env=env)
             return {
                 "success": True,
                 "tool": tool_name,
