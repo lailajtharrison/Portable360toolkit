@@ -1,6 +1,6 @@
 # Portable 360 Toolkit
 
-A single-file macOS-native tool that processes 360 video footage into Gaussian splats through a browser-based GUI. Also works as a [Claude Code skill](https://docs.anthropic.com/en/docs/claude-code/skills).
+A single-file macOS-native tool that processes 360 video footage into Gaussian splats through a browser-based GUI.
 
 ## Pipeline
 
@@ -33,24 +33,15 @@ cargo install --path crates/brush-cli
 
 ## Usage
 
-### As a standalone tool
-
 ```bash
 python3 portable360toolkit.py
 ```
 
 Opens a browser GUI at http://127.0.0.1:8360. Select a 360 video and walk through the 5-step pipeline.
 
-### As a Claude Code skill
+## Claude Code Skill
 
-Add to your project's `.claude/skills/` or install globally:
-
-```bash
-# Clone into Claude Code skills directory
-git clone https://github.com/lailajtharrison/portable-360-toolkit.git ~/.claude/skills/portable-360-toolkit
-```
-
-Then ask Claude: "process my 360 video" or "run the 360 pipeline".
+This toolkit also has a companion [Claude Code skill](https://github.com/lailajtharrison/portable-360-toolkit-skill) that lets Claude guide you through the pipeline interactively.
 
 ## How It Works
 
