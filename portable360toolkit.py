@@ -705,6 +705,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <div class="actions">
       <button class="btn btn-run" id="btn-splat" onclick="launchSplat()">Launch Training</button>
+      <button class="btn btn-run" id="btn-install-brush" onclick="installBrush()" style="display:none;background:#e67e22">Install Brush</button>
       <button class="btn btn-open" id="btn-supersplat" onclick="window.open('https://playcanvas.com/supersplat/editor','_blank')" style="display:none">Open in SuperSplat</button>
     </div>
 
@@ -1065,8 +1066,31 @@ async function launchSplat() {
   if (result.success) {
     markStepDone(5);
     document.getElementById('btn-supersplat').style.display = '';
+    document.getElementById('btn-install-brush').style.display = 'none';
     setStatus(5, result.message, 'success');
   } else {
+    if (result.error && result.error.includes('No Gaussian splat tools')) {
+      document.getElementById('btn-install-brush').style.display = '';
+    }
+    setStatus(5, result.error, 'error');
+  }
+}
+
+async function installBrush() {
+  document.getElementById('btn-install-brush').disabled = true;
+  document.getElementById('btn-install-brush').textContent = 'Installing Brush...';
+  showProgress(5, true);
+  setStatus(5, 'Installing Brush (cloning repo + building from source). This may take 5-10 minutes...', 'info');
+
+  const result = await api('/api/install-brush', {});
+  showProgress(5, false);
+  document.getElementById('btn-install-brush').disabled = false;
+
+  if (result.success) {
+    document.getElementById('btn-install-brush').style.display = 'none';
+    setStatus(5, result.message, 'success');
+  } else {
+    document.getElementById('btn-install-brush').textContent = 'Install Brush';
     setStatus(5, result.error, 'error');
   }
 }
@@ -1178,6 +1202,7 @@ class ToolkitHandler(http.server.BaseHTTPRequestHandler):
             "/api/list-frames": self.handle_list_frames,
             "/api/run-colmap": self.handle_run_colmap,
             "/api/launch-splat": self.handle_launch_splat,
+            "/api/install-brush": self.handle_install_brush,
             "/api/open-folder": self.handle_open_folder,
             "/api/progress": self.handle_progress,
         }
@@ -1959,6 +1984,75 @@ class ToolkitHandler(http.server.BaseHTTPRequestHandler):
             }
         except Exception as e:
             return {"success": False, "error": str(e)}
+
+    def handle_install_brush(self, data):
+        """Auto-install Brush Gaussian splat trainer from source."""
+        # Check if Rust/Cargo is available
+        cargo = shutil.which("cargo")
+        if not cargo:
+            # Try to install Rust via rustup
+            rustup = shutil.which("rustup")
+            if not rustup:
+                try:
+                    update_progress("install-brush", 0, 3, "Installing Rust toolchain...")
+                    result = subprocess.run(
+                        ["bash", "-c", "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y"],
+                        capture_output=True, text=True, timeout=300
+                    )
+                    if result.returncode != 0:
+                        return {"success": False, "error": f"Failed to install Rust: {result.stderr}"}
+                    # Update PATH for this process
+                    cargo_bin = os.path.expanduser("~/.cargo/bin")
+                    os.environ["PATH"] = cargo_bin + ":" + os.environ.get("PATH", "")
+                    cargo = os.path.join(cargo_bin, "cargo")
+                except Exception as e:
+                    return {"success": False, "error": f"Failed to install Rust: {e}"}
+            else:
+                try:
+                    subprocess.run([rustup, "default", "stable"], capture_output=True, timeout=120)
+                    cargo = os.path.expanduser("~/.cargo/bin/cargo")
+                except Exception:
+                    pass
+
+        if not cargo or not os.path.isfile(cargo):
+            return {"success": False, "error": "Cargo not found. Install Rust from https://rustup.rs"}
+
+        # Clone Brush into ~/brush if not already there
+        brush_dir = os.path.expanduser("~/brush")
+        if not os.path.isdir(brush_dir):
+            update_progress("install-brush", 1, 3, "Cloning Brush repository...")
+            try:
+                result = subprocess.run(
+                    ["git", "clone", "https://github.com/ArthurBrussee/brush.git", brush_dir],
+                    capture_output=True, text=True, timeout=300
+                )
+                if result.returncode != 0:
+                    return {"success": False, "error": f"Failed to clone Brush: {result.stderr}"}
+            except Exception as e:
+                return {"success": False, "error": f"Failed to clone Brush: {e}"}
+
+        # Build and install
+        update_progress("install-brush", 2, 3, "Building Brush (this takes a few minutes)...")
+        try:
+            result = subprocess.run(
+                [cargo, "install", "--path", os.path.join(brush_dir, "crates", "brush-cli")],
+                capture_output=True, text=True, timeout=900,
+                cwd=brush_dir
+            )
+            if result.returncode != 0:
+                return {"success": False, "error": f"Build failed: {result.stderr[-500:]}"}
+        except subprocess.TimeoutExpired:
+            return {"success": False, "error": "Build timed out (>15 min). Try running manually: cd ~/brush && cargo install --path crates/brush-cli"}
+        except Exception as e:
+            return {"success": False, "error": f"Build failed: {e}"}
+
+        # Verify installation
+        brush_path = shutil.which("brush") or os.path.expanduser("~/.cargo/bin/brush")
+        if os.path.isfile(brush_path):
+            update_progress("install-brush", 3, 3, "Brush installed successfully!", done=True)
+            return {"success": True, "message": f"Brush installed at {brush_path}. You can now launch training."}
+        else:
+            return {"success": False, "error": "Build completed but brush binary not found. Check ~/.cargo/bin/"}
 
     def handle_open_folder(self, data):
         folder = data.get("path", "")

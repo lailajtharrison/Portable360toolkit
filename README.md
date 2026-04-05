@@ -23,13 +23,7 @@ brew install ffmpeg colmap
 pip3 install ultralytics  # YOLOv8 operator masking
 ```
 
-For Gaussian splat training, install [Brush](https://github.com/ArthurBrussworst/brush):
-```bash
-git clone https://github.com/ArthurBrussworst/brush.git
-cd brush
-cargo build --release
-cargo install --path crates/brush-cli
-```
+Brush (Gaussian splat trainer) is auto-installed from the GUI when you reach Step 5. No manual setup needed.
 
 ## Usage
 
