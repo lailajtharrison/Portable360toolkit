@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+target/
+*.egg-info/
+dist/
+build/
+.DS_Store
+*_project/
