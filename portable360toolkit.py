@@ -19,8 +19,41 @@ import webbrowser
 from pathlib import Path
 
 import hashlib
+import urllib.request
 import numpy as np
 from PIL import Image, ImageFilter
+
+# --- COLMAP vocab tree (FAISS format, required by COLMAP 3.13+) ---
+
+VOCAB_TREE_URL = "https://github.com/colmap/colmap/releases/download/3.11.1/vocab_tree_faiss_flickr100K_words256K.bin"
+VOCAB_TREE_SHA256 = "96ca8ec8ea60b1f73465aaf2c401fd3b3ca75cdba2d3c50d6a2f6f760f275ddc"
+VOCAB_TREE_PATH = os.path.expanduser("~/.colmap/vocab_tree_faiss_flickr100K_words256K.bin")
+
+
+def ensure_vocab_tree():
+    """Download FAISS-format vocab tree once into ~/.colmap/, verify SHA-256.
+    Returns absolute path on success, raises on failure."""
+    if os.path.isfile(VOCAB_TREE_PATH):
+        try:
+            with open(VOCAB_TREE_PATH, "rb") as f:
+                actual = hashlib.sha256(f.read()).hexdigest()
+            if actual == VOCAB_TREE_SHA256:
+                return VOCAB_TREE_PATH
+            print(f"[vocab_tree] sha mismatch on cached file, re-downloading", flush=True)
+            os.remove(VOCAB_TREE_PATH)
+        except Exception as e:
+            print(f"[vocab_tree] error reading cached file ({e}), re-downloading", flush=True)
+    os.makedirs(os.path.dirname(VOCAB_TREE_PATH), exist_ok=True)
+    print(f"[vocab_tree] downloading {VOCAB_TREE_URL}", flush=True)
+    urllib.request.urlretrieve(VOCAB_TREE_URL, VOCAB_TREE_PATH)
+    with open(VOCAB_TREE_PATH, "rb") as f:
+        actual = hashlib.sha256(f.read()).hexdigest()
+    if actual != VOCAB_TREE_SHA256:
+        os.remove(VOCAB_TREE_PATH)
+        raise RuntimeError(f"vocab tree SHA-256 mismatch: got {actual}, expected {VOCAB_TREE_SHA256}")
+    print(f"[vocab_tree] cached at {VOCAB_TREE_PATH}", flush=True)
+    return VOCAB_TREE_PATH
+
 
 # --- Project Workspace ---
 
@@ -1749,6 +1782,7 @@ class ToolkitHandler(http.server.BaseHTTPRequestHandler):
         """Run COLMAP SfM pipeline on the project workspace."""
         project_dir = data.get("project_dir", "").strip()
         quality = data.get("quality", "standard")
+        print(f"[step4] handle_run_colmap project_dir={project_dir!r} quality={quality!r}", flush=True)
 
         if not project_dir or not os.path.isdir(project_dir):
             return {"success": False, "error": "Project directory not found"}
@@ -1810,9 +1844,9 @@ class ToolkitHandler(http.server.BaseHTTPRequestHandler):
                 pass
 
         # Quality presets
-        # Sequential overlap must span at least num_splits so adjacent
-        # frames' crops can match each other (not just within-frame)
-        seq_overlap = num_splits + 4
+        # Sequential overlap covers all 7 same-timestamp rig views (num_splits-1)
+        # plus ~9 next-timestamp views — strong local connectivity.
+        seq_overlap = num_splits + 8
         if quality == "fast":
             match_type = "sequential"
             extra_extract = ["--ImageReader.single_camera", "1",
@@ -1823,30 +1857,63 @@ class ToolkitHandler(http.server.BaseHTTPRequestHandler):
             extra_extract = ["--SiftExtraction.max_image_size", "4000"]
             extra_match = []
         else:
-            match_type = "exhaustive"
+            # default "standard" — sequential + vocab-tree loop closure.
+            # Loop closure catches cross-trajectory revisits (operator walking
+            # past their own viewpoint, hallway returns, doorways crossed twice)
+            # that pure sequential matching misses. Empirically transforms a
+            # fragmented 7-submodel run into 1-2 unified models on building
+            # walkthroughs.
+            match_type = "sequential"
             extra_extract = []
-            extra_match = []
+            try:
+                vocab_path = ensure_vocab_tree()
+                extra_match = [
+                    "--SequentialMatching.overlap", str(seq_overlap),
+                    "--SequentialMatching.loop_detection", "1",
+                    "--SequentialMatching.loop_detection_period", "8",
+                    "--SequentialMatching.loop_detection_num_images", "30",
+                    "--SequentialMatching.vocab_tree_path", vocab_path,
+                ]
+            except Exception as e:
+                print(f"[step4] WARN failed to provision vocab tree: {e}; "
+                      f"falling back to sequential without loop detection", flush=True)
+                extra_match = ["--SequentialMatching.overlap", str(seq_overlap)]
 
         # Check for masks — COLMAP expects mask files with same name as image but .png
         # and pixel value 0 = ignore, 255 = use (inverted from our convention)
-        has_masks = os.path.isdir(masks_dir) and len(os.listdir(masks_dir)) > 0
-        if has_masks:
-            # Our masks: 255 = masked (operator/nadir), 0 = unmasked
-            # COLMAP expects: 0 = ignore, 255 = keep (white = use for features)
-            # Invert masks into a COLMAP-compatible directory
-            colmap_masks_dir = os.path.join(project_dir, "masks_colmap")
-            os.makedirs(colmap_masks_dir, exist_ok=True)
-            for mf in os.listdir(masks_dir):
-                if mf.endswith(".png"):
+        mask_args = []
+        try:
+            has_masks = os.path.isdir(masks_dir) and len(os.listdir(masks_dir)) > 0
+            if has_masks:
+                # Our masks: 255 = masked (operator/nadir), 0 = unmasked
+                # COLMAP expects: 0 = ignore, 255 = keep (white = use for features)
+                # Invert masks into a COLMAP-compatible directory
+                colmap_masks_dir = os.path.join(project_dir, "masks_colmap")
+                os.makedirs(colmap_masks_dir, exist_ok=True)
+                mask_files = [mf for mf in os.listdir(masks_dir) if mf.endswith(".png")]
+                print(f"[step4] inverting {len(mask_files)} masks into {colmap_masks_dir}", flush=True)
+                ok = 0
+                skipped = 0
+                for mf in mask_files:
                     src = os.path.join(masks_dir, mf)
                     dst = os.path.join(colmap_masks_dir, Path(mf).stem + ".jpg.png")
-                    if not os.path.isfile(dst):
-                        m = np.array(Image.open(src))
-                        inverted = 255 - m
-                        Image.fromarray(inverted).save(dst)
-            mask_args = ["--ImageReader.mask_path", colmap_masks_dir]
-        else:
-            mask_args = []
+                    if os.path.isfile(dst):
+                        ok += 1
+                        continue
+                    try:
+                        m = np.array(Image.open(src).convert("L"), dtype=np.uint8)
+                        inverted = (255 - m).astype(np.uint8)
+                        Image.fromarray(inverted, mode="L").save(dst)
+                        ok += 1
+                    except Exception as e:
+                        skipped += 1
+                        print(f"[step4] WARN skipping mask {mf}: {e}", flush=True)
+                print(f"[step4] mask inversion done: ok={ok} skipped={skipped}", flush=True)
+                mask_args = ["--ImageReader.mask_path", colmap_masks_dir]
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            return {"success": False, "error": f"Mask preparation failed: {e}"}
 
         stages = ["extraction", "matching", "mapping"]
         start_idx = stages.index(resume_from) + 1 if resume_from in stages else 0
@@ -1858,11 +1925,14 @@ class ToolkitHandler(http.server.BaseHTTPRequestHandler):
                     cmd = [colmap_bin, "feature_extractor",
                            "--database_path", db_path,
                            "--image_path", images_dir] + mask_args + extra_extract
+                    print(f"[step4] feature_extractor: {' '.join(cmd)}", flush=True)
                     r = subprocess.run(cmd, capture_output=True, text=True, timeout=7200)
                     if r.returncode != 0:
+                        print(f"[step4] feature_extractor stderr:\n{r.stderr}", flush=True)
                         return {"success": False, "error": f"Feature extraction failed: {r.stderr[-300:]}"}
                     with open(manifest_path, "w") as f:
                         json.dump({"image_hash": image_hash, "last_stage": "extraction"}, f)
+                    print(f"[step4] feature_extractor done", flush=True)
 
                 # Matching
                 if start_idx <= 1:
@@ -1872,11 +1942,14 @@ class ToolkitHandler(http.server.BaseHTTPRequestHandler):
                     else:
                         cmd = [colmap_bin, "exhaustive_matcher",
                                "--database_path", db_path]
+                    print(f"[step4] {match_type}_matcher: {' '.join(cmd)}", flush=True)
                     r = subprocess.run(cmd, capture_output=True, text=True, timeout=14400)
                     if r.returncode != 0:
+                        print(f"[step4] {match_type}_matcher stderr:\n{r.stderr}", flush=True)
                         return {"success": False, "error": f"Matching failed: {r.stderr[-300:]}"}
                     with open(manifest_path, "w") as f:
                         json.dump({"image_hash": image_hash, "last_stage": "matching"}, f)
+                    print(f"[step4] {match_type}_matcher done", flush=True)
 
                 # Mapping
                 if start_idx <= 2:
@@ -1884,11 +1957,14 @@ class ToolkitHandler(http.server.BaseHTTPRequestHandler):
                            "--database_path", db_path,
                            "--image_path", images_dir,
                            "--output_path", sparse_dir]
+                    print(f"[step4] mapper: {' '.join(cmd)}", flush=True)
                     r = subprocess.run(cmd, capture_output=True, text=True, timeout=14400)
                     if r.returncode != 0:
+                        print(f"[step4] mapper stderr:\n{r.stderr}", flush=True)
                         return {"success": False, "error": f"Mapping failed: {r.stderr[-300:]}"}
                     with open(manifest_path, "w") as f:
                         json.dump({"image_hash": image_hash, "last_stage": "mapping"}, f)
+                    print(f"[step4] mapper done", flush=True)
 
                 return {
                     "success": True,
@@ -1902,6 +1978,8 @@ class ToolkitHandler(http.server.BaseHTTPRequestHandler):
         except subprocess.TimeoutExpired:
             return {"success": False, "error": "COLMAP timed out"}
         except Exception as e:
+            import traceback
+            traceback.print_exc()
             return {"success": False, "error": str(e)}
 
     def handle_launch_splat(self, data):
