@@ -35,7 +35,7 @@ Opens a browser GUI at http://127.0.0.1:8360. Select a 360 video and walk throug
 
 ## Claude Code Skill
 
-This toolkit also has a companion [Claude Code skill](https://github.com/lailajtharrison/portable-360-toolkit-skill) that lets Claude guide you through the pipeline interactively.
+`SKILL.md` in this repo is a Claude Code skill that walks you through the pipeline interactively. Copy it into `~/.claude/skills/portable-360-toolkit/` to use it.
 
 ## How It Works
 
@@ -60,4 +60,4 @@ The toolkit runs a local Python HTTP server with an embedded HTML/CSS/JS fronten
 
 ## License
 
-MIT
+MIT. See [LICENSE](LICENSE).
